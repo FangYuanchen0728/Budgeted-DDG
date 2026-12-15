@@ -1,0 +1,283 @@
+# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+
+import timm
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from domainbed.lib import wide_resnet
+from domainbed.networks.backbones import get_backbone
+import domainbed.networks.vision_transformer as vision_transformer
+
+
+class SqueezeLastTwo(nn.Module):
+    """
+    A module which squeezes the last two dimensions,
+    ordinary squeeze can be a problem for batch size 1
+    """
+
+    def __init__(self):
+        super(SqueezeLastTwo, self).__init__()
+
+    def forward(self, x):
+        return x.view(x.shape[0], x.shape[1])
+
+
+class MLP(nn.Module):
+    """Just  an MLP"""
+
+    def __init__(self, n_inputs, n_outputs, hparams):
+        super(MLP, self).__init__()
+        self.input = nn.Linear(n_inputs, hparams["mlp_width"])
+        self.dropout = nn.Dropout(hparams["mlp_dropout"])
+        self.hiddens = nn.ModuleList(
+            [
+                nn.Linear(hparams["mlp_width"], hparams["mlp_width"])
+                for _ in range(hparams["mlp_depth"] - 2)
+            ]
+        )
+        self.output = nn.Linear(hparams["mlp_width"], n_outputs)
+        self.n_outputs = n_outputs
+
+    def forward(self, x):
+        x = self.input(x)
+        x = self.dropout(x)
+        x = F.relu(x)
+        for hidden in self.hiddens:
+            x = hidden(x)
+            x = self.dropout(x)
+            x = F.relu(x)
+        x = self.output(x)
+        return x
+
+
+class ResNet(torch.nn.Module):
+    """ResNet with the softmax chopped off and the batchnorm frozen"""
+
+    def __init__(self, input_shape, hparams):
+        super(ResNet, self).__init__()
+        self.network, self.n_outputs = get_backbone(
+            hparams.model, preserve_readout=False, pretrained=hparams.pretrained
+        )
+
+        # adapt number of channels
+        nc = input_shape[0]
+        if nc != 3:
+            tmp = self.network.conv1.weight.data.clone()
+
+            self.network.conv1 = nn.Conv2d(
+                nc, 64, kernel_size=(7, 7), stride=(2, 2), padding=(3, 3), bias=False
+            )
+
+            for i in range(nc):
+                self.network.conv1.weight.data[:, i, :, :] = tmp[:, i % 3, :, :]
+
+        self.hparams = hparams
+        self.dropout = nn.Dropout(hparams["resnet_dropout"])
+        self.freeze_bn()
+
+    def forward(self, x):
+        """Encode x into a feature vector of size n_outputs."""
+        return self.dropout(self.network(x))
+
+    def train(self, mode=True):
+        """
+        Override the default train() to freeze the BN parameters
+        """
+        super().train(mode)
+        self.freeze_bn()
+
+    def freeze_bn(self):
+        for m in self.network.modules():
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()
+
+
+# class DeiT_Base(timm.models.vit_deit_base_distilled_patch16_224):
+#     def __init__(self):
+#         super(DeiT_Base, self).__init__(pretrained=True)
+
+
+class VIT(torch.nn.Module):
+    """DeiT and ViT models"""
+
+    def __init__(self, input_shape, hparams):
+        super(VIT, self).__init__()
+        if hparams["pretrained"] == "False":
+            self.network, self.n_outputs = get_backbone(
+                hparams.backbone, preserve_readout=False, pretrained=False
+            )
+        else:
+            self.network, self.n_outputs = get_backbone(
+                hparams.backbone, preserve_readout=False, pretrained=True
+            )
+        self.hparams = hparams
+
+    def forward(self, x):
+        """Encode x into a feature vector of size n_outputs."""
+        output = self.network(x)
+        return output
+
+    def train(self, mode=True):
+        """
+        Override the default train() to freeze the BN parameters
+        """
+        super().train(mode)
+        # self.freeze_bn()
+
+    def freeze_bn(self):
+        for m in self.network.modules():
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()
+
+
+class MNIST_CNN(nn.Module):
+    """
+    Hand-tuned architecture for MNIST.
+    Weirdness I've noticed so far with this architecture:
+    - adding a linear layer after the mean-pool in features hurts
+        RotatedMNIST-100 generalization severely.
+    """
+
+    n_outputs = 128
+
+    def __init__(self, input_shape):
+        super(MNIST_CNN, self).__init__()
+        self.conv1 = nn.Conv2d(input_shape[0], 64, 3, 1, padding=1)
+        self.conv2 = nn.Conv2d(64, 128, 3, stride=2, padding=1)
+        self.conv3 = nn.Conv2d(128, 128, 3, 1, padding=1)
+        self.conv4 = nn.Conv2d(128, 128, 3, 1, padding=1)
+
+        self.bn0 = nn.GroupNorm(8, 64)
+        self.bn1 = nn.GroupNorm(8, 128)
+        self.bn2 = nn.GroupNorm(8, 128)
+        self.bn3 = nn.GroupNorm(8, 128)
+
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.squeezeLastTwo = SqueezeLastTwo()
+
+    def forward(self, x):
+        x = self.conv1(x)
+        x = F.relu(x)
+        x = self.bn0(x)
+
+        x = self.conv2(x)
+        x = F.relu(x)
+        x = self.bn1(x)
+
+        x = self.conv3(x)
+        x = F.relu(x)
+        x = self.bn2(x)
+
+        x = self.conv4(x)
+        x = F.relu(x)
+        x = self.bn3(x)
+
+        x = self.avgpool(x)
+        x = self.squeezeLastTwo(x)
+        return x
+
+
+class ContextNet(nn.Module):
+    def __init__(self, input_shape):
+        super(ContextNet, self).__init__()
+
+        # Keep same dimensions
+        padding = (5 - 1) // 2
+        self.context_net = nn.Sequential(
+            nn.Conv2d(input_shape[0], 64, 5, padding=padding),
+            nn.BatchNorm2d(64),
+            nn.ReLU(),
+            nn.Conv2d(64, 64, 5, padding=padding),
+            nn.BatchNorm2d(64),
+            nn.ReLU(),
+            nn.Conv2d(64, 1, 5, padding=padding),
+        )
+
+    def forward(self, x):
+        return self.context_net(x)
+
+
+
+
+
+def Featurizer(input_shape, hparams, **kwargs):
+    """Auto-select an appropriate featurizer for the given input shape."""
+    # if len(input_shape) == 1:
+    #     return MLP(input_shape[0], 128, hparams)
+    # elif input_shape[1:3] == (28, 28):
+    #     return MNIST_CNN(input_shape)
+    # elif input_shape[1:3] == (32, 32):
+    #     return wide_resnet.Wide_ResNet(input_shape, 16, 2, 0.0)
+    if (
+        hparams["backbone"].startswith("deit")
+        or hparams["backbone"].startswith("vit")
+        or hparams["backbone"].startswith("clip")
+    ):
+        hparams["model"] = hparams["backbone"]
+    if input_shape[1:3] == (224, 224):
+        return ResNet(input_shape, hparams, **kwargs)
+    else:
+        raise NotImplementedError(f"Input shape {input_shape} is not supported")
+    # elif hparams["backbone"].startswith("deit") or hparams["backbone"].startswith(
+    #     "vit"
+    # ):
+    #     print("USING ViT backbone  .....")
+    #     return VIT(input_shape, hparams)
+    # elif input_shape[1:3] == (224, 224):
+    #     if hparams["backbone"].startswith("clip"):
+    #         print("USING CLIP INIT .....")
+    #         hparams["model"] = hparams["backbone"]
+    #     return ResNet(input_shape, hparams)
+    # else:
+    #     raise NotImplementedError(f"Input shape {input_shape} is not supported")
+
+# def Featurizer(input_shape, hparams):
+#     """Auto-select an appropriate featurizer for the given input shape."""
+#     if hparams['backbone'] == 'clip':
+#     # if 'clip_' in hparams['backbone']:
+#         return CLIP_Featurizer(hparams)
+#     elif len(input_shape) == 1:
+#         return MLP(input_shape[0], 128, hparams)
+#     # elif input_shape[1:3] == (28, 28):
+#         # return MNIST_CNN(input_shape)
+#     # elif input_shape[1:3] == (32, 32):
+#         # return wide_resnet.Wide_ResNet(input_shape, 16, 2, 0.)
+#     elif input_shape[1:3] == (224, 224) and hparams['backbone'] in ['resnet50', 'resnet18', 'resnet50-BN', 'resnet18-BN']:
+#         return ResNet(input_shape, hparams)
+#     elif input_shape[1:3] == (224, 224) and 'ViT-' in hparams['backbone']:
+#         return vision_transformer.ViT2(input_shape, hparams)
+#     # elif input_shape[1:3] == (224, 224) and hparams['backbone'] in ['B_16', 'B_32', 'L_16', 'L_32']:
+#         # return vision_transformer.ViT(input_shape, hparams)
+#     elif input_shape[1:3] == (224, 224) and 'dino' in hparams['backbone']:
+#         return vision_transformer.DINO(input_shape, hparams)
+#     elif input_shape[1:3] == (224, 224) and 'DeiT' in hparams['backbone']:
+#         return vision_transformer.DeiT(input_shape, hparams)
+#     elif input_shape[1:3] == (224, 224) and 'HViT' in hparams['backbone']:
+#         return vision_transformer.HybridViT(input_shape, hparams)
+#     # elif input_shape[1:3] == (224, 224) and 'Mixer' in hparams['backbone']:
+#     #     return mlp_mixer.MLPMixer(input_shape, hparams)
+#     # elif input_shape[1:3] == (224, 224) and 'BiT' in hparams['backbone']:
+#     #     return big_transfer.BiT(input_shape, hparams)
+#     else:
+#         raise NotImplementedError
+
+
+# class CLIP_Featurizer(nn.Module):
+#     def __init__(self, hparams):
+#         super().__init__()
+#         print(hparams['clip_backbone'])
+#         # RN50 -> 1024
+#         # RN50x4 -> 640
+#         # RN50x16 -> 768
+#         # RN101, ViT-B/32, ViT-B/16 -> 512
+#         if hparams['clip_backbone'] not in ['ViT-B/32', 'ViT-B/16', 'RN101']:
+#             raise ValueError('Unknown clip_backbone: {}'.format(hparams['clip_backbone']))
+        
+#         print(f'Using {hparams["clip_backbone"]}...')
+#         self.clip_model = clip.load(hparams["clip_backbone"])[0].float()
+#         self.n_outputs = 512
+    
+#     def forward(self, x):
+#         return self.clip_model.encode_image(x)
+

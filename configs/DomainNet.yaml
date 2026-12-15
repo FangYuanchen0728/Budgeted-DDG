@@ -1,0 +1,13 @@
+swad: True
+swad_kwargs:
+  n_converge: 3
+  n_tolerance: 6
+  tolerance_ratio: 0.3
+batch_size: 22
+data_augmentation: True
+val_augment: False
+class_balanced: False
+lr: 0.00005
+weight_decay: 0.0
+optimizer: adam
+sd_config_path: config_tta.yaml
